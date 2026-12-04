@@ -1,8 +1,9 @@
-const ChainState = require('../src/utils/state/chain');
-
 jest.mock('../src/utils/env', () => ({
   getEvmRpcUrls: () => ['base:https://configured.example/rpc']
 }));
+jest.unmock('../src/datasources/evm-providers');
+
+const ChainState = require('../src/utils/state/chain');
 
 const PRIMARY_URL = 'https://configured.example/rpc';
 const BACKUP_URL = 'https://mainnet.base.org';
