@@ -1,123 +1,57 @@
-name: Diagnose Pinto graph proxy
+name: Verify public Pinto season history
 
-on: workflow_dispatch
+on:
+  push:
+    branches:
+      - diagnose/production-graph-health
 
 permissions: {}
 
 jobs:
-  inspect-proxy:
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Install deployment SSH key
+      - name: Query the live season history gateway
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -H ${{ secrets.SERVER_HOST }} >> ~/.ssh/known_hosts
-      - name: Collect redacted proxy health signals
-        env:
-          HOST: ${{ secrets.SERVER_HOST }}
-          OPERATOR: ${{ secrets.USERNAME }}
-        run: |
-          ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/id_ed25519 "$OPERATOR@$HOST" 'bash -s' <<'REMOTE'
-          set -u
-          name=subgraph-proxy-prod-koajs-1
-          docker inspect --format='container state={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$name" 2>/dev/null || echo 'proxy container not found or inaccessible'
-          port=$(docker port "$name" 3001/tcp 2>/dev/null | awk -F: 'NR == 1 { print $NF }')
-          probe() {
-            label=$1
-            url=$2
-            code=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
-              --data '{"query":"{ _meta { block { number } hasIndexingErrors } }"}' "$url" 2>/dev/null)
-            printf '%s HTTP %s\n' "$label" "$code"
-          }
-          if [ -n "$port" ]; then
-            probe local-proxy "http://127.0.0.1:$port/pintostalk"
-          fi
-          probe public-proxy https://graph.pinto.money/pintostalk
-          df -P / | awk 'NR == 2 { print "root disk usage", $5 }'
-          docker logs --since 20m --tail 500 "$name" 2>&1 | awk '
-            /Initialized e-/ { initialized++ }
-            /Failed to initialize e-/ { init_fail++ }
-            /Server running on port/ { listening++ }
-            /Invalid environment configured|Cannot read properties of undefined|is not iterable/ { config++ }
-            /[Aa]uthentication|[Uu]nauthorized|[Ff]orbidden|[Ii]nvalid API [Kk]ey/ { auth++ }
-            /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|fetch failed/ { net++ }
-            /[Rr]ate limit|429/ { rate++ }
-            /[Nn]o available endpoints|out of sync|[Ii]ndexing [Ee]rror/ { index_count++ }
-            END {
-              printf "proxy log counts: initialized=%d init_failed=%d listening=%d config_errors=%d upstream_auth=%d network_errors=%d rate_limit=%d indexing_errors=%d\n",
-                initialized,init_fail,listening,config,auth,net,rate,index_count
-            }'
-          if [ -r /var/log/nginx/error.log ]; then
-            tail -n 500 /var/log/nginx/error.log | awk '
-              /graph\.pinto\.money/ && /upstream timed out/ { timeout++ }
-              /graph\.pinto\.money/ && /Connection refused|no live upstreams/ { refused++ }
-              END { printf "recent nginx log counts: timeout=%d refused=%d\n", timeout,refused }'
-          fi
-          docker exec -i "$name" node 2>/dev/null <<'NODE' || echo 'upstream diagnostics unavailable'
-          const subgraphs = (process.env.ENABLED_SUBGRAPHS || "").split(",");
-          const endpointPatterns = (process.env.ENDPOINTS || "").split("|");
-          const endpointMappings = (process.env.ENDPOINT_SG_IDS || "").split("|").map(value => value.split(","));
-          const pinto = subgraphs.indexOf("pintostalk");
-          const check = async (pattern, index) => {
-            const id = endpointMappings[index]?.[pinto]?.trim();
-            if (!pattern || !id) return;
-            try {
-              const url = new URL(pattern.replace("<sg-id>", id));
-              const endpoint = /(alchemy\.com|satsuma)/.test(url.hostname) ? "Alchemy" :
-                url.hostname.endsWith("thegraph.com") ? "The Graph" : "configured provider";
-              const response = await fetch(url, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ query: "{ _meta { block { number } hasIndexingErrors } version(id: \"subgraph\") { versionNumber chain } }" }),
-                signal: AbortSignal.timeout(8000),
-              });
-              if (!response.ok) {
-                console.log("pintostalk upstream", index, endpoint, "HTTP", response.status);
-                return;
+          node <<'NODE'
+          const query = /* GraphQL */ `{
+            _meta { block { number } hasIndexingErrors }
+            seasons(first: 3, orderBy: season, orderDirection: desc) { season rewardBeans }
+            siloHourlySnapshots(first: 3, orderBy: season, orderDirection: desc) { season deltaBeanMints }
+            fieldHourlySnapshots(first: 3, orderBy: season, orderDirection: desc) { season podRate }
+          }`;
+          const endpoint = 'https://graph.pinto.money/pintostalk';
+          (async () => {
+            for (let attempt = 1; attempt <= 7; attempt++) {
+              try {
+                const response = await fetch(endpoint, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ query }),
+                  signal: AbortSignal.timeout(9500)
+                });
+                if (!response.ok) {
+                  console.log('History check', attempt, 'gateway HTTP', response.status);
+                } else {
+                  const result = await response.json();
+                  const data = result.data;
+                  const expected = ['seasons', 'siloHourlySnapshots', 'fieldHourlySnapshots'];
+                  if (!result.errors?.length && expected.every(key => data?.[key]?.length === 3) &&
+                      Number.isSafeInteger(data?._meta?.block?.number) && data._meta.hasIndexingErrors !== true) {
+                    console.log('Public season history verified at indexed block', data._meta.block.number);
+                    expected.forEach(key => console.log(key, data[key].map(record => record.season).join(', ')));
+                    return;
+                  }
+                  const diagnostic = (result.errors || []).map(value => value?.message || '').join(' ');
+                  const invalid = diagnostic.match(/Cannot query field "([A-Za-z]+)"/);
+                  console.log('History check', attempt, invalid ? 'field missing: ' + invalid[1] : 'expected data missing');
+                }
+              } catch (error) {
+                console.log('History check', attempt, error.name === 'TimeoutError' ? 'timeout' : 'invalid or unavailable response');
               }
-              const data = await response.json().catch(() => null);
-              const meta = data?.data?._meta;
-              if (Number.isSafeInteger(meta?.block?.number)) {
-                console.log("pintostalk upstream", index, endpoint, "indexed block", meta.block.number, "indexing errors", meta.hasIndexingErrors === true, "version present", Boolean(data?.data?.version?.versionNumber));
-              } else {
-                const error = (data?.errors || []).map(value => value?.message || "").join(" ");
-                const category = /auth|api key|forbidden/i.test(error) ? "authentication" :
-                  /not found|missing subgraph|not deployed|no allocations|no indexer/i.test(error) ? "deployment unavailable" :
-                  /rate.limit|rate limit/i.test(error) ? "rate limit" : "no indexed metadata";
-                console.log("pintostalk upstream", index, endpoint, "HTTP 200", category);
-              }
-            } catch (error) {
-              console.log("pintostalk upstream", index, error?.name === "TimeoutError" ? "request timed out" : "network or response failure");
+              if (attempt < 7) await new Promise(resolve => setTimeout(resolve, 11000));
             }
-          };
-          Promise.all(endpointPatterns.map(check));
-          
-          const rpcCheck = async (url, name) => {
-            try {
-              const response = await fetch(url, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
-                signal: AbortSignal.timeout(6000),
-              });
-              const body = await response.json().catch(() => null);
-              const block = /^0x[0-9a-f]+$/i.test(body?.result || "") ? Number(body.result) : "none";
-              const code = Number.isInteger(body?.error?.code) ? body.error.code : "none";
-              console.log("base RPC", name, "HTTP", response.status, "block", block, "error code", code);
-            } catch (error) {
-              console.log("base RPC", name, error?.name === "TimeoutError" ? "request timed out" : "network or response failure");
-            }
-          };
-          const baseRpcConfig = (process.env.EVM_RPC_URLS || "").split(",")
-            .find(value => /^(base|8453|base-mainnet):/i.test(value));
-          if (baseRpcConfig) rpcCheck(baseRpcConfig.slice(baseRpcConfig.indexOf(":") + 1), "configured");
-          else console.log("base RPC configured mapping absent");
-          rpcCheck("https://mainnet.base.org", "public");
-          fetch("http://127.0.0.1:3001/", { signal: AbortSignal.timeout(3000) })
-            .then(response => console.log("container listener HTTP", response.status))
-            .catch(error => console.log("container listener", error?.name === "TimeoutError" ? "timed out" : "not reachable"));
+            process.exitCode = 1;
+          })();
           NODE
-          REMOTE
