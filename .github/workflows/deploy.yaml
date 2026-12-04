@@ -1,67 +1,98 @@
-name: Deploy
+name: Diagnose Pinto graph proxy
 
-on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-    inputs:
-      environment:
-        description: 'Deployment environment (prod/dev)'
-        required: true
-      branch:
-        description: 'Branch name'
-        required: true
+on: workflow_dispatch
+
+permissions: {}
 
 jobs:
-  validation:
+  inspect-proxy:
     runs-on: ubuntu-latest
-    outputs:
-      environment: ${{ steps.check_env.outputs.environment }}
-      branch: ${{ steps.check_env.outputs.branch }}
+    timeout-minutes: 4
     steps:
-      - name: Set defaults for push event
-        id: set_defaults
-        run: |
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            echo "ENVIRONMENT=prod" >> $GITHUB_ENV
-            echo "BRANCH=main" >> $GITHUB_ENV
-          else
-            echo "ENVIRONMENT=${{ github.event.inputs.environment }}" >> $GITHUB_ENV
-            echo "BRANCH=${{ github.event.inputs.branch }}" >> $GITHUB_ENV
-          fi
-
-      - name: Validate environment input
-        id: check_env
-        run: |
-          # Check if the environment is either 'prod' or 'dev'
-          if [[ "$ENVIRONMENT" != "prod" && "$ENVIRONMENT" != "dev" ]]; then
-            echo "Error: Environment must be 'prod' or 'dev'."
-            exit 1
-          fi
-
-          # Additional check for 'prod' deployment to be from 'main' branch only
-          if [[ "$ENVIRONMENT" == "prod" && "$BRANCH" != "main" ]]; then
-            echo "Error: Production deployments can only be made from the 'main' branch."
-            exit 1
-          fi
-
-          # Output for use in the subsequent job
-          echo "environment=$ENVIRONMENT" >> $GITHUB_OUTPUT
-          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
-
-  deploy:
-    needs: validation
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install SSH key
+      - name: Install deployment SSH key
         run: |
           mkdir -p ~/.ssh
           echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -H ${{ secrets.SERVER_HOST }} >> ~/.ssh/known_hosts
-
-      - name: Execute Remote Deployment Script
+      - name: Collect redacted proxy health signals
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          OPERATOR: ${{ secrets.USERNAME }}
         run: |
-          ssh -i ~/.ssh/id_ed25519 ${{ secrets.USERNAME }}@${{ secrets.SERVER_HOST }} \
-          "bash ${{secrets.DEPLOY_SCRIPT_PATH}} ${{ needs.validation.outputs.branch }} ${{ needs.validation.outputs.environment }}"
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/id_ed25519 "$OPERATOR@$HOST" 'bash -s' <<'REMOTE'
+          set -u
+          name=subgraph-proxy-prod-koajs-1
+          docker inspect --format='container state={{.State.Status}} restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$name" 2>/dev/null || echo 'proxy container not found or inaccessible'
+          port=$(docker port "$name" 3001/tcp 2>/dev/null | awk -F: 'NR == 1 { print $NF }')
+          probe() {
+            label=$1
+            url=$2
+            code=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+              --data '{"query":"{ _meta { block { number } hasIndexingErrors } }"}' "$url" 2>/dev/null)
+            printf '%s HTTP %s\n' "$label" "$code"
+          }
+          if [ -n "$port" ]; then
+            probe local-proxy "http://127.0.0.1:$port/pintostalk"
+          fi
+          probe public-proxy https://graph.pinto.money/pintostalk
+          df -P / | awk 'NR == 2 { print "root disk usage", $5 }'
+          docker logs --since 20m --tail 500 "$name" 2>&1 | awk '
+            /Initialized e-/ { initialized++ }
+            /Failed to initialize e-/ { init_fail++ }
+            /Server running on port/ { listening++ }
+            /Invalid environment configured|Cannot read properties of undefined|is not iterable/ { config++ }
+            /[Aa]uthentication|[Uu]nauthorized|[Ff]orbidden|[Ii]nvalid API [Kk]ey/ { auth++ }
+            /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|fetch failed/ { net++ }
+            /[Rr]ate limit|429/ { rate++ }
+            /[Nn]o available endpoints|out of sync|[Ii]ndexing [Ee]rror/ { index++ }
+            END {
+              printf "proxy log counts: initialized=%d init_failed=%d listening=%d config_errors=%d upstream_auth=%d network_errors=%d rate_limit=%d indexing_errors=%d\n",
+                initialized,init_fail,listening,config,auth,net,rate,index
+            }'
+          if [ -r /var/log/nginx/error.log ]; then
+            tail -n 500 /var/log/nginx/error.log | awk '
+              /graph\.pinto\.money/ && /upstream timed out/ { timeout++ }
+              /graph\.pinto\.money/ && /Connection refused|no live upstreams/ { refused++ }
+              END { printf "recent nginx log counts: timeout=%d refused=%d\n", timeout,refused }'
+          fi
+          docker exec -i "$name" node 2>/dev/null <<'NODE' || echo 'upstream diagnostics unavailable'
+          const subgraphs = (process.env.ENABLED_SUBGRAPHS || "").split(",");
+          const endpointPatterns = (process.env.ENDPOINTS || "").split("|");
+          const endpointMappings = (process.env.ENDPOINT_SG_IDS || "").split("|").map(value => value.split(","));
+          const pinto = subgraphs.indexOf("pintostalk");
+          const check = async (pattern, index) => {
+            const id = endpointMappings[index]?.[pinto]?.trim();
+            if (!pattern || !id) return;
+            try {
+              const url = new URL(pattern.replace("<sg-id>", id));
+              const endpoint = url.hostname.endsWith("alchemy.com") ? "Alchemy" :
+                url.hostname.endsWith("thegraph.com") ? "The Graph" : "configured provider";
+              const response = await fetch(url, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ query: "{ _meta { block { number } hasIndexingErrors } version { versionNumber chain } }" }),
+                signal: AbortSignal.timeout(8000),
+              });
+              if (!response.ok) {
+                console.log("pintostalk upstream", index, endpoint, "HTTP", response.status);
+                return;
+              }
+              const data = await response.json().catch(() => null);
+              const meta = data?.data?._meta;
+              if (Number.isSafeInteger(meta?.block?.number)) {
+                console.log("pintostalk upstream", index, endpoint, "indexed block", meta.block.number, "indexing errors", meta.hasIndexingErrors === true);
+              } else {
+                const error = (data?.errors || []).map(value => value?.message || "").join(" ");
+                const category = /auth|api key|forbidden/i.test(error) ? "authentication" :
+                  /not found|missing subgraph|not deployed|no allocations|no indexer/i.test(error) ? "deployment unavailable" :
+                  /rate.limit|rate limit/i.test(error) ? "rate limit" : "no indexed metadata";
+                console.log("pintostalk upstream", index, endpoint, "HTTP 200", category);
+              }
+            } catch (error) {
+              console.log("pintostalk upstream", index, error?.name === "TimeoutError" ? "request timed out" : "network or response failure");
+            }
+          };
+          Promise.all(endpointPatterns.map(check));
+          NODE
+          REMOTE
