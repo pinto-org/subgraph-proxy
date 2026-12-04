@@ -45,10 +45,10 @@ jobs:
             /[Aa]uthentication|[Uu]nauthorized|[Ff]orbidden|[Ii]nvalid API [Kk]ey/ { auth++ }
             /ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|UND_ERR|fetch failed/ { net++ }
             /[Rr]ate limit|429/ { rate++ }
-            /[Nn]o available endpoints|out of sync|[Ii]ndexing [Ee]rror/ { index++ }
+            /[Nn]o available endpoints|out of sync|[Ii]ndexing [Ee]rror/ { index_count++ }
             END {
               printf "proxy log counts: initialized=%d init_failed=%d listening=%d config_errors=%d upstream_auth=%d network_errors=%d rate_limit=%d indexing_errors=%d\n",
-                initialized,init_fail,listening,config,auth,net,rate,index
+                initialized,init_fail,listening,config,auth,net,rate,index_count
             }'
           if [ -r /var/log/nginx/error.log ]; then
             tail -n 500 /var/log/nginx/error.log | awk '
@@ -66,12 +66,12 @@ jobs:
             if (!pattern || !id) return;
             try {
               const url = new URL(pattern.replace("<sg-id>", id));
-              const endpoint = url.hostname.endsWith("alchemy.com") ? "Alchemy" :
+              const endpoint = /(alchemy\.com|satsuma)/.test(url.hostname) ? "Alchemy" :
                 url.hostname.endsWith("thegraph.com") ? "The Graph" : "configured provider";
               const response = await fetch(url, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
-                body: JSON.stringify({ query: "{ _meta { block { number } hasIndexingErrors } version { versionNumber chain } }" }),
+                body: JSON.stringify({ query: "{ _meta { block { number } hasIndexingErrors } version(id: \"subgraph\") { versionNumber chain } }" }),
                 signal: AbortSignal.timeout(8000),
               });
               if (!response.ok) {
@@ -81,7 +81,7 @@ jobs:
               const data = await response.json().catch(() => null);
               const meta = data?.data?._meta;
               if (Number.isSafeInteger(meta?.block?.number)) {
-                console.log("pintostalk upstream", index, endpoint, "indexed block", meta.block.number, "indexing errors", meta.hasIndexingErrors === true);
+                console.log("pintostalk upstream", index, endpoint, "indexed block", meta.block.number, "indexing errors", meta.hasIndexingErrors === true, "version present", Boolean(data?.data?.version?.versionNumber));
               } else {
                 const error = (data?.errors || []).map(value => value?.message || "").join(" ");
                 const category = /auth|api key|forbidden/i.test(error) ? "authentication" :
@@ -94,5 +94,30 @@ jobs:
             }
           };
           Promise.all(endpointPatterns.map(check));
+          
+          const rpcCheck = async (url, name) => {
+            try {
+              const response = await fetch(url, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
+                signal: AbortSignal.timeout(6000),
+              });
+              const body = await response.json().catch(() => null);
+              const block = /^0x[0-9a-f]+$/i.test(body?.result || "") ? Number(body.result) : "none";
+              const code = Number.isInteger(body?.error?.code) ? body.error.code : "none";
+              console.log("base RPC", name, "HTTP", response.status, "block", block, "error code", code);
+            } catch (error) {
+              console.log("base RPC", name, error?.name === "TimeoutError" ? "request timed out" : "network or response failure");
+            }
+          };
+          const baseRpcConfig = (process.env.EVM_RPC_URLS || "").split(",")
+            .find(value => /^(base|8453|base-mainnet):/i.test(value));
+          if (baseRpcConfig) rpcCheck(baseRpcConfig.slice(baseRpcConfig.indexOf(":") + 1), "configured");
+          else console.log("base RPC configured mapping absent");
+          rpcCheck("https://mainnet.base.org", "public");
+          fetch("http://127.0.0.1:3001/", { signal: AbortSignal.timeout(3000) })
+            .then(response => console.log("container listener HTTP", response.status))
+            .catch(error => console.log("container listener", error?.name === "TimeoutError" ? "timed out" : "not reachable"));
           NODE
           REMOTE
