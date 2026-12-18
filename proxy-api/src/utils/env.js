@@ -53,7 +53,16 @@ class EnvUtil {
     if (subgraphIndex === -1) {
       throw new Error(`Unsupported subgraph: ${subgraphName}`);
     }
-    return ENDPOINTS[endpointIndex].replace('<sg-id>', ENDPOINT_SG_IDS[endpointIndex][subgraphIndex]);
+    const url = ENDPOINTS[endpointIndex].replace('<sg-id>', ENDPOINT_SG_IDS[endpointIndex][subgraphIndex]);
+    // Retire the legacy Ormi price route. Explicit future releases and other providers take precedence.
+    if (
+      subgraphName === 'pinto' &&
+      ENDPOINT_TYPES[endpointIndex] === 'ormi' &&
+      url.startsWith('https://api.subgraph.ormilabs.com/')
+    ) {
+      return url.replace(/\/subgraphs\/pinto\/1\.2\.7(?=\/gn\/?(?:[?#]|$))/, '/subgraphs/pinto-fast/1.4.1');
+    }
+    return url;
   }
 
   static endpointsForSubgraph(subgraphName) {
