@@ -13,6 +13,7 @@ async function appStartup() {
   activateJobs(EnvUtil.getEnabledCronJobs());
 
   await InitService.initAllStates();
+  require('./services/pinto-cutover').start();
 
   const app = new Koa();
 
