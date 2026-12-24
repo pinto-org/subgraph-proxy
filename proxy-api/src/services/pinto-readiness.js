@@ -4,7 +4,7 @@ const eth = '0x3e111115a82df6190e36adf0d552880663a4dbf1';
 const btc = '0x3e11226fe3d85142b734abce6e58918d5828d1b4';
 const usd = '0x3e1133ac082716ddc3114bbefeed8b1731ea9cb1';
 const metadata =
-  '_meta { deployment hasIndexingErrors block { number } } version(id:"subgraph") { subgraphName versionNumber chain }';
+  '_meta { deployment hasIndexingErrors block { number timestamp } } version(id:"subgraph") { subgraphName versionNumber chain }';
 const fields = [
   'publisherExecutions',
   'operatorExecutions',
@@ -19,7 +19,8 @@ const releases = {
     to: 'exchange2-release',
     version: '1.3.1',
     cid: 'QmTXQ45wrEkQPjmHJNKRPhbASga3Mp6ziLB7sR8ucoYuUm',
-    query: `prior:wells(block:{number:72220000},first:100){id reserves}
+    query: `seasons(first:1,orderBy:season,orderDirection:desc){season timestamp}
+      prior:wells(block:{number:72220000},first:100){id reserves}
       cut:wells(block:{number:74696501},first:100){
         id boredWell pumps{id} wellFunction{id} tokenRates
         upgradeHistory(where:{effectiveBlock:"74696501"}){boredWell}
@@ -33,7 +34,7 @@ const releases = {
     to: 'pintostalk-release',
     version: '1.13.2',
     cid: 'QmdxbMfLtWgsKQJc9T9JegkNAjMUKK4NvsBXuS7jWmPKGT',
-    query: `seasons(first:1,orderBy:season,orderDirection:desc){season sunriseBlock}
+    query: `seasons(first:1,orderBy:season,orderDirection:desc){season sunriseBlock timestamp:createdAt}
       silo(id:"0xd1a0d188e861ed9d15773a2f3574a2e94134ba8f",block:{number:72220000}){stalk}
       before:tractorRewards(first:100,block:{number:74696500}){id ${fields.join(' ')}}
       rows:tractorRewards(first:100,block:{number:74696501}){id farmer{id creationBlock} ${fields.join(' ')}}
@@ -96,7 +97,7 @@ function verifyExchange({ prior, cut, fees, trades }) {
 function verifyRewards({ before, rows, policies, seasons, silo, _meta }) {
   const season = seasons[0];
   if (
-    !(season.season >= 18343 && Number(season.sunriseBlock) <= _meta.block.number) ||
+    !(Number(season.sunriseBlock) >= 74796359 && Number(season.sunriseBlock) <= _meta.block.number) ||
     silo.stalk !== '411707229116370366962213'
   )
     return false;
@@ -155,7 +156,12 @@ function current(name, data, head) {
 
 function ready(name, data, head) {
   try {
-    return current(name, data, head) && releases[name].valid(data);
+    if (!current(name, data, head)) return false;
+    // Require a recent Sunrise in addition to indexed blocks. A paused
+    // protocol can delay activation, without interrupting the existing route.
+    const latest = data.seasons[0];
+    const age = data._meta.block.timestamp - Number(latest.timestamp);
+    return latest.season >= 18343 && age >= 0 && age < 7200 && releases[name].valid(data);
   } catch {
     return false;
   }

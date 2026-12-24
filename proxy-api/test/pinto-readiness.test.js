@@ -3,7 +3,12 @@ const { ready, releases, candidateUrl } = require('../src/services/pinto-readine
 const block = 74798000;
 function result(name) {
   return {
-    _meta: { deployment: releases[name].cid, hasIndexingErrors: false, block: { number: block } },
+    _meta: {
+      deployment: releases[name].cid,
+      hasIndexingErrors: false,
+      block: { number: block, timestamp: 1798150011 }
+    },
+    seasons: [{ season: 18343, timestamp: '1798149648' }],
     version: { subgraphName: name, chain: 'base', versionNumber: releases[name].version }
   };
 }
@@ -81,7 +86,7 @@ function stalk() {
     ...result('pintostalk'),
     rows,
     before,
-    seasons: [{ season: 18343, sunriseBlock: '74796359' }],
+    seasons: [{ season: 18343, timestamp: '1798149648', sunriseBlock: '74796359' }],
     policies: [usd, eth, btc, usd, btc].map((well, i) => ({ well, configVersion: i ? '3' : '2' })),
     silo: { stalk: '411707229116370366962213' }
   };
@@ -99,6 +104,7 @@ test.each([
     (d) => (d.version.versionNumber = '1.1.1'),
     (d) => (d._meta.hasIndexingErrors = true),
     (d) => (d._meta.block.number = '74798000'),
+    (d) => (d.seasons[0].timestamp = '1798120000'),
     (d) => (d.errors = [{}])
   ]) {
     const value = fixture();
@@ -131,6 +137,7 @@ test('Pintostalk rejects a missing farmer, malformed key, shifted balance, missi
       d.rows[1].operatorExecutions++;
     },
     (d) => d.policies.pop(),
+    (d) => (d.seasons[0].sunriseBlock = '0'),
     (d) => (d.silo.stalk = '0')
   ]) {
     const value = stalk();

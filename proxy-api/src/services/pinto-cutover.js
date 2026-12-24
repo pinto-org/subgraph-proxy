@@ -24,11 +24,20 @@ async function probe(index, name, url, checks) {
 
 function watch(index, name, url) {
   let sample;
+  let lastStage;
+  function pending(stage) {
+    if (lastStage !== stage) console.log('Base release pending', name, stage);
+    lastStage = stage;
+    sample = undefined;
+  }
   async function check() {
     let next = 300000;
+    let stage = sample ? 'checkpoint query' : 'metadata query';
     try {
       const data = await probe(index, name, url, sample ? releases[name].query : '');
+      stage = 'Base head';
       const head = await Chain.getChainHead('base');
+      stage = 'indexing';
       if (current(name, data, head)) {
         const block = data._meta.block.number;
         if (!sample) {
@@ -41,14 +50,13 @@ function watch(index, name, url) {
           console.log('Enabled Base release', name, releases[name].version, block);
           return;
         } else {
-          console.log('Base release pending verification', name, block);
-          sample = undefined;
+          pending(block > sample ? 'data check' : 'awaiting a newer block');
         }
       } else {
-        sample = undefined;
+        pending(stage);
       }
     } catch {
-      sample = undefined;
+      pending(stage);
     }
     setTimeout(check, next).unref();
   }
