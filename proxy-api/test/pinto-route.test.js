@@ -21,7 +21,7 @@ afterEach(() => {
 test('selects the verified price deployment for the legacy Pinto production path only', () => {
   const env = configure();
   expect(env.underlyingUrl(0, 'pinto')).toBe(gateway + 'pinto-fast/1.4.1/gn');
-  expect(env.underlyingUrl(0, 'exchange')).toBe(gateway + 'exchange2/1.3.0/gn');
+  expect(env.underlyingUrl(0, 'exchange')).toBe(gateway + 'exchange2-release/1.3.1/gn');
   expect(env.underlyingUrl(0, 'pintostalk')).toBe(gateway + 'pintostalk/1.12.3/gn');
 });
 
@@ -35,4 +35,33 @@ test('preserves endpoint selection and other providers', () => {
   expect(configure({ endpoint: other }).underlyingUrl(0, 'pinto')).toBe(other.replace('<sg-id>', 'pinto/1.2.7'));
   expect(configure({ type: 'graph' }).underlyingUrl(0, 'pinto')).toBe(gateway + 'pinto/1.2.7/gn');
   expect(configure({ id: '' }).endpointsForSubgraph('pinto')).toEqual([]);
+});
+
+const farm = 'https://api.subgraph.ormilabs.com/api/example/subgraphs/';
+test('starts on the verified Farm Exchange release after each restart', () => {
+  for (const suffix of ['/gn', '/gn/', '/gn?test=1']) {
+    const env = configure({ endpoint: farm + '<sg-id>' + suffix });
+    expect(env.underlyingUrl(0, 'exchange')).toBe(farm + 'exchange2-release/1.3.1' + suffix);
+    expect(env.underlyingUrl(0, 'pintostalk')).toBe(farm + 'pintostalk/1.12.3' + suffix);
+    expect(env.underlyingUrl(0, 'pinto')).toBe(farm + 'pinto-fast/1.4.1' + suffix);
+  }
+});
+
+test.each([
+  'exchange2/1.3.00',
+  'exchange2/1.3.2',
+  'exchange2-fast/1.4.1',
+  'exchange2-release/1.3.1',
+  'exchange2/latest'
+])('preserves explicit Exchange selection %s', (id) => {
+  const endpoint = farm + id + '/gn';
+  expect(configure({ endpoint }).underlyingUrl(0, 'exchange')).toBe(endpoint);
+});
+
+test('leaves non-Ormi and non-Exchange routes alone', () => {
+  const endpoint = farm + 'exchange2/1.3.0/gn';
+  const other = 'https://other.example.com/subgraphs/exchange2/1.3.0/gn';
+  expect(configure({ endpoint: other }).underlyingUrl(0, 'exchange')).toBe(other);
+  expect(configure({ endpoint, type: 'graph' }).underlyingUrl(0, 'exchange')).toBe(endpoint);
+  expect(configure({ endpoint }).underlyingUrl(0, 'pintostalk')).toBe(endpoint);
 });
