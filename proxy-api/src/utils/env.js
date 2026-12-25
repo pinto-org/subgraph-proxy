@@ -54,6 +54,11 @@ class EnvUtil {
       throw new Error(`Unsupported subgraph: ${subgraphName}`);
     }
     const url = ENDPOINTS[endpointIndex].replace('<sg-id>', ENDPOINT_SG_IDS[endpointIndex][subgraphIndex]);
+    // Select the verified Farm Exchange release before the first client is cached.
+    if (subgraphName === 'exchange') {
+      const { candidateUrl } = require('../services/pinto-readiness');
+      return candidateUrl(subgraphName, ENDPOINT_TYPES[endpointIndex], url) ?? url;
+    }
     // Retire the legacy Ormi price route. Explicit future releases and other providers take precedence.
     if (
       subgraphName === 'pinto' &&
