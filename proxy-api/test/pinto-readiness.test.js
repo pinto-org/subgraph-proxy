@@ -1,6 +1,6 @@
 const { ready, releases, candidateUrl } = require('../src/services/pinto-readiness');
 
-const block = 74798000;
+const block = 75631000;
 function result(name) {
   return {
     _meta: {
@@ -17,7 +17,7 @@ const prefix = 'https://api.subgraph.ormilabs.com/api/public/project/subgraphs/'
 test('only upgrades the two legacy production paths on Ormi', () => {
   expect(candidateUrl('exchange', 'ormi', prefix + 'exchange2/1.3.0/gn')).toBe(prefix + 'exchange2-release/1.3.1/gn');
   expect(candidateUrl('pintostalk', 'ormi', prefix + 'pintostalk/1.12.3/gn?x=1')).toBe(
-    prefix + 'pintostalk-release/1.13.2/gn?x=1'
+    prefix + 'pintostalk-release/1.13.3/gn?x=1'
   );
   for (const path of [
     'exchange2/1.3.10/gn',
@@ -82,8 +82,22 @@ function stalk() {
   const before = rows.map((r) => ({ ...r }));
   before[0].operatorExecutions--;
   before.push({ ...before[1], id: before[0].id.replace('-0-', '-<\u0014-'), operatorExecutions: 1 });
+  const later = rows.map((r) => ({ ...r }));
+  const extra = '0x39f02ca7bec0660a095dd153b6d4d191d5090536';
+  later.push({
+    ...rows[1],
+    id: extra + '-0-0xb170000aeefa790fa61d6e837d1035906839a3c8',
+    farmer: { id: extra },
+    operatorExecutions: 4,
+    operatorPosAmount: '24000000'
+  });
+  later[0].publisherExecutions += 8;
+  later[0].publisherPosAmount = '1369321128';
+  later[1].operatorExecutions += 4;
+  later[1].operatorPosAmount = '24000000';
   return {
     ...result('pintostalk'),
+    later,
     rows,
     before,
     seasons: [{ season: 18343, timestamp: '1798149648', sunriseBlock: '74796359' }],
@@ -103,7 +117,7 @@ test.each([
     (d) => (d.version.chain = 'eth'),
     (d) => (d.version.versionNumber = '1.1.1'),
     (d) => (d._meta.hasIndexingErrors = true),
-    (d) => (d._meta.block.number = '74798000'),
+    (d) => (d._meta.block.number = '75631000'),
     (d) => (d.seasons[0].timestamp = '1798120000'),
     (d) => (d.errors = [{}])
   ]) {
@@ -130,6 +144,11 @@ test('Exchange rejects a phantom, lost upgrade, old pump, wrong unit, wrong rese
 });
 test('Pintostalk rejects a missing farmer, malformed key, shifted balance, missing policy or different Stalk', () => {
   for (const change of [
+    (d) => d.rows.splice(0, 11),
+    (d) => d.later.pop(),
+    (d) => (d.later[1].id = d.later[1].id.replace('-0-', '-<\u0014-')),
+    (d) => (d.later[1].operatorPosAmount = '12000000'),
+    (d) => (d.later[0].publisherExecutions -= 1),
     (d) => (d.rows[0].farmer = null),
     (d) => (d.rows[0].id = 'broken'),
     (d) => {
