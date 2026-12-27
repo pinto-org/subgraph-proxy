@@ -226,4 +226,125 @@ describe('staged deployment', () => {
     expect(setEndpoint).not.toHaveBeenCalled();
     expect(state.updateStatesWithResult).not.toHaveBeenCalled();
   });
+
+  describe('Pintostalk history', () => {
+    const env = require('../src/utils/env');
+    const evm = require('../src/datasources/evm-providers');
+    const candidate = prefix + 'pintostalk-release/1.13.3/gn';
+    const tokenUrl = prefix + 'pinto-fast/1.4.1/gn';
+    const call = jest.fn();
+
+    beforeEach(() => {
+      env.endpointsForSubgraph.mockReturnValue([0]);
+      env.underlyingUrl.mockReturnValue(tokenUrl);
+      evm.providerForChain = jest.fn().mockReturnValue({ call });
+      call.mockReset().mockResolvedValue('0x' + 5213500000n.toString(16).padStart(64, '0'));
+    });
+
+    function fixture() {
+      const latest = stalk();
+      latest._meta.block.number++;
+      latest.seasons[0] = { season: 18395, sunriseBlock: String(block - 10), timestamp: '1798149648' };
+      const seasons = [13973, 13974, 13975, 13976, 18393, 18394];
+      // Vary both balances within the last complete Season. Pod Rate is set
+      // before incentive minting; dividing the two closing balances is wrong.
+      const supply = [
+        '10642681298306',
+        '10642688614324',
+        '10642706175583',
+        '10642723736842',
+        '10735027384702',
+        '10735028345360'
+      ];
+      const starts = [47807000, 47808826, 47810600, 47812400, block - 36010, block - 18010];
+      const temps = ['3244.5', '3245', '3245.5', '3246', '5213', '5213.5'];
+      const history = result('pintostalk');
+      history.history = seasons.map((season, i) => ({
+        season,
+        sunriseBlock: String(starts[i]),
+        beans: supply[i],
+        incentiveBeans: '7316018',
+        price: '0.05',
+        marketCap: '532134.4307162'
+      }));
+      history.snapshots = seasons.map((season, i) => ({
+        season,
+        temperature: temps[i],
+        deltaTemperature: '0.5',
+        unharvestablePods: i === 5 ? '47000000000000' : '46623118045899',
+        podRate: String(46623118045899 / Number(supply[i - 1] ?? supply[0]))
+      }));
+      history.opening = [{ season: 18395, price: '0.05', marketCap: '536751.45', beans: '10735029000000' }];
+      const token = result('pintostalk');
+      token.version = { subgraphName: 'pinto', chain: 'base', versionNumber: '1.4.1' };
+      token._meta.deployment = 'token';
+      token.opening = [{ season: 18395, beanHourlySnapshot: { supply: '10735029000000' } }];
+      token.history = seasons.map((season, i) => ({ season, beanHourlySnapshot: { supply: supply[i] } }));
+      return { latest, history, token };
+    }
+
+    async function check({ latest, history, token }) {
+      respond(stalk());
+      respond(latest);
+      respond(history);
+      respond(token);
+      await watch(0, 'pintostalk', candidate);
+      await jest.advanceTimersByTimeAsync(15000);
+    }
+
+    test('compares completed Seasons at one block before promoting only the pinned candidate', async () => {
+      const data = fixture();
+      await check(data);
+      expect(setEndpoint).toHaveBeenCalledWith(candidate);
+      expect(global.fetch.mock.calls.slice(2).map(([url]) => url)).toEqual([candidate, tokenUrl]);
+      for (const [, options] of global.fetch.mock.calls.slice(2)) {
+        const { query } = JSON.parse(options.body);
+        expect(query).toContain('13974');
+        expect(query).toContain(String(block - 11));
+        expect(query).toContain('18394');
+      }
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({ blockTag: block - 11 }));
+      expect(state.updateStatesWithResult).toHaveBeenCalledWith(0, 'pintostalk', data.latest);
+    });
+
+    test.each([
+      ['missing Sunrise', ({ history }) => history.history.splice(1, 1)],
+      ['wrong Sunrise block', ({ history }) => (history.history[1].sunriseBlock = '47808827')],
+      ['missing incentive', ({ history }) => (history.history[1].incentiveBeans = '0')],
+      ['duplicate historical Season', ({ history }) => (history.history[1] = history.history[0])],
+      ['missing Field record', ({ history }) => history.snapshots.splice(1, 1)],
+      ['missed Temperature increase', ({ history }) => (history.snapshots[1].temperature = '3244.5')],
+      ['bad Temperature delta', ({ history }) => (history.snapshots[1].deltaTemperature = '0')],
+      ['post-gap supply reset', ({ history }) => (history.history[2].beans = '17561259')],
+      ['missing token snapshot', ({ token }) => (token.history[2].beanHourlySnapshot = null)],
+      ['token indexing error', ({ token }) => (token._meta.hasIndexingErrors = true)],
+      ['different candidate between probes', ({ history }) => (history._meta.deployment = 'other')],
+      ['stale token supply', ({ token }) => (token.history[5].beanHourlySnapshot.supply = '10735028345361')],
+      ['unmatched opening supply', ({ token }) => (token.opening[0].beanHourlySnapshot.supply = '1')],
+      ['recent supply lost', ({ history }) => (history.history[5].beans = '92339731036')],
+      ['missing token height', ({ token }) => delete token._meta.block.number],
+      ['wrong token network', ({ token }) => (token.version.chain = 'eth')],
+      ['bad historical market cap', ({ history }) => (history.history[1].marketCap = '0.01')],
+      [
+        'stale head after verification',
+        () =>
+          chain.getChainHead
+            .mockResolvedValueOnce(block)
+            .mockResolvedValueOnce(block + 1)
+            .mockResolvedValueOnce(block + 60)
+      ],
+      ['broken recent Pod Rate', ({ history }) => (history.snapshots[5].podRate = '504.9137849')],
+      ['missing recent Pod Rate', ({ history }) => delete history.snapshots[5].podRate],
+      ['broken opening market cap', ({ history }) => (history.opening[0].marketCap = '4975')],
+      ['stale on-chain Temperature', () => call.mockResolvedValue('0x' + 5213000000n.toString(16).padStart(64, '0'))],
+      ['Base RPC failure', () => call.mockRejectedValue(new Error('offline'))],
+      ['unconfigured token index', () => env.endpointsForSubgraph.mockReturnValue([])]
+    ])('retains the fallback on %s', async (_label, corrupt) => {
+      const data = fixture();
+      corrupt(data);
+      await check(data);
+      expect(setEndpoint).not.toHaveBeenCalled();
+      expect(state.updateStatesWithResult).not.toHaveBeenCalled();
+    });
+  });
 });
