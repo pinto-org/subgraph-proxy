@@ -365,6 +365,20 @@ describe('Subgraph Proxy - Core', () => {
     });
   });
 
+  test('Accepts a requested block which is up to 10 seconds ahead of the known chain head', async () => {
+    jest.spyOn(SubgraphState, 'getEndpointChain').mockReturnValueOnce('base').mockReturnValueOnce('base');
+    const failedBlock = (requested) =>
+      SubgraphProxyService._failedBlockException(
+        new Error(
+          `has only indexed up to block number ${responseBlock - 30} and data for block number ${requested} is therefore not yet available`
+        ),
+        0,
+        'bean'
+      );
+    await expect(failedBlock(responseBlock + 50)).resolves.toBe(responseBlock + 50);
+    await expect(failedBlock(responseBlock + 51)).rejects.toThrow(RequestError);
+  });
+
   describe('Retry limit', () => {
     let now;
     let pauses;
