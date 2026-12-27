@@ -65,7 +65,7 @@ function watch(index, name, url) {
 
 function start() {
   for (const name of Env.getEnabledSubgraphs()) {
-    if (!Object.hasOwn(releases, name)) continue;
+    if (!Object.hasOwn(releases, name) || releases[name].autoActivate !== true) continue;
     for (const index of Env.endpointsForSubgraph(name)) {
       const url = candidateUrl(name, Env.getEndpointTypes()[index], Env.underlyingUrl(index, name));
       if (url) void watch(index, name, url);

@@ -15,6 +15,7 @@ const fields = [
 ];
 const releases = {
   exchange: {
+    autoActivate: true,
     from: 'exchange2/1.3.0',
     to: 'exchange2-release',
     version: '1.3.1',
@@ -30,6 +31,9 @@ const releases = {
     valid: verifyExchange
   },
   pintostalk: {
+    // The graft parent is missing Season 13974. Reward checks alone cannot
+    // authorize a switch. Keep this off until a clean index is reconciled.
+    autoActivate: false,
     from: 'pintostalk/1.12.3',
     to: 'pintostalk-release',
     version: '1.13.3',
