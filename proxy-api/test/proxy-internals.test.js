@@ -5,6 +5,7 @@ const SubgraphClients = require('../src/datasources/subgraph-clients');
 const ChainState = require('../src/utils/state/chain');
 const RequestError = require('../src/error/request-error');
 const EndpointError = require('../src/error/endpoint-error');
+const EndpointTimeoutError = require('../src/error/endpoint-timeout-error');
 const { captureAndReturn } = require('./utils/capture-args');
 
 const beanResponse = require('./mock-responses/bean.json');
@@ -142,6 +143,45 @@ describe('Subgraph Proxy - Core', () => {
       expect(endpointArgCapture[1]).toEqual(['beanstalk', [0], [0], null]);
       expect(endpointArgCapture[2]).toEqual(['beanstalk', [0, 1], [0, 1], null]);
       expect(endpointArgCapture[3]).toEqual(['beanstalk']);
+    });
+    test('Second endpoint succeeds after the first timed out', async () => {
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockImplementationOnce(async () => async () => {
+          throw new EndpointTimeoutError();
+        })
+        .mockResolvedValueOnce(async () => beanResponse);
+
+      await expect(_getQueryResult()).resolves.not.toThrow();
+
+      expect(endpointArgCapture[1]).toEqual(['bean', [0], [0], null]);
+      // Avoided by the next requests
+      expect(SubgraphState.isRecentlyHavingError(0, 'bean')).toBe(true);
+    });
+    test('Both endpoints time out', async () => {
+      jest.spyOn(SubgraphClients, 'makeCallableClient').mockImplementation(async () => async () => {
+        throw new EndpointTimeoutError();
+      });
+      const checkFatalError = jest.spyOn(SubgraphStatusService, 'checkFatalError').mockResolvedValue(undefined);
+
+      await expect(_getQueryResult()).rejects.toMatchObject({ statusCode: 504 });
+      expect(EndpointBalanceUtil.chooseEndpoint).toHaveBeenCalledTimes(3);
+      expect(checkFatalError).not.toHaveBeenCalled();
+    });
+    test('One endpoint times out - user error on the other', async () => {
+      jest
+        .spyOn(SubgraphClients, 'makeCallableClient')
+        .mockImplementationOnce(async () => async () => {
+          throw new EndpointTimeoutError();
+        })
+        .mockImplementationOnce(async () => async () => {
+          throw new Error('Generic failure reason');
+        });
+      jest.spyOn(SubgraphStatusService, 'checkFatalError').mockResolvedValue(undefined);
+
+      const error = await _getQueryResult().catch((e) => e);
+      expect(error).toBeInstanceOf(RequestError);
+      expect(error.message).toEqual('Generic failure reason');
     });
     test('One endpoint is out of sync', async () => {
       jest
@@ -322,6 +362,54 @@ describe('Subgraph Proxy - Core', () => {
       expect(EndpointBalanceUtil.chooseEndpoint).toHaveBeenCalledTimes(3);
       expect(endpointArgCapture[1]).toEqual(['bean', [0], [0], minRequiredBlock]);
       expect(endpointArgCapture[2]).toEqual(['bean', [0, 1], [0, 1], minRequiredBlock]);
+    });
+  });
+
+  describe('Retry limit', () => {
+    let now;
+    let pauses;
+
+    beforeEach(() => {
+      now = Date.now();
+      pauses = [];
+      jest.spyOn(Date, 'now').mockImplementation(() => now);
+      jest.spyOn(global, 'setTimeout').mockImplementation((fn, delay) => {
+        now += delay;
+        pauses.push(delay);
+        fn();
+      });
+      jest.spyOn(EnvUtil, 'endpointsForSubgraph').mockReturnValue([0]);
+      jest.spyOn(EndpointBalanceUtil, 'chooseEndpoint').mockReset().mockResolvedValue(0);
+      jest.spyOn(SubgraphState, 'getEndpointChain').mockReturnValue('ethereum');
+    });
+    afterEach(() => {
+      Date.now.mockRestore();
+      global.setTimeout.mockRestore();
+      jest.spyOn(EnvUtil, 'endpointsForSubgraph').mockReturnValue([0, 1]);
+    });
+
+    test.each([
+      [
+        'the requested block does not get indexed',
+        `has only indexed up to block number 20581042 and data for block number ${responseBlock} is therefore not yet available`,
+        'Subgraph has not indexed up to the latest block (currently at 20581042).',
+        [500, 4000, 500, 8000, 500, 16000, 500]
+      ],
+      [
+        'the endpoint keeps failing',
+        'Store error: database unavailable',
+        'The subgraph is currently unable to process this request. Please try again later.',
+        [4000, 8000, 16000]
+      ]
+    ])('Gives up if %s', async (_, reason, message, expectedPauses) => {
+      jest.spyOn(SubgraphClients, 'makeCallableClient').mockResolvedValue(async () => {
+        throw new Error(reason);
+      });
+
+      const error = await _getQueryResult(responseBlock).catch((e) => e);
+      expect(error).toBeInstanceOf(EndpointError);
+      expect(error).toMatchObject({ statusCode: 503, message });
+      expect(pauses).toEqual(expectedPauses);
     });
   });
 
