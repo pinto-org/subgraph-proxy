@@ -18,7 +18,7 @@
     "express": "^4.19.2",
     "graphiql": "^3.4.0",
     "graphiql-explorer": "^0.9.0",
-    "parcel": "^2.12.0",
+    "parcel": "^2.16.4",
     "react": "^16.14.0",
     "react-dom": "^16.14.0"
   },
