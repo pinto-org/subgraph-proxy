@@ -192,6 +192,25 @@ describe('staged deployment', () => {
   function respond(data, errors) {
     global.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ data, errors }) });
   }
+  test('startup keeps Pintostalk on the configured client across restarts while Exchange remains eligible', async () => {
+    const env = require('../src/utils/env');
+    env.getEnabledSubgraphs.mockReturnValue(['pintostalk', 'pinto', 'exchange']);
+    env.endpointsForSubgraph.mockReturnValue([0]);
+    env.getEndpointTypes = jest.fn().mockReturnValue(['ormi']);
+    env.underlyingUrl.mockImplementation((_index, name) => prefix + releases[name].from + '/gn');
+    const { start } = require('../src/services/pinto-cutover');
+    for (let i = 0; i < 2; ++i) {
+      respond(exchange());
+      const next = exchange();
+      next._meta.block.number++;
+      respond(next);
+      start();
+      await jest.advanceTimersByTimeAsync(310000);
+    }
+    expect(global.fetch.mock.calls.map(([url]) => url)).toEqual(Array(4).fill(endpoint));
+    expect(setEndpoint.mock.calls).toEqual([[endpoint], [endpoint]]);
+    expect(state.updateStatesWithResult.mock.calls.map((args) => args[1])).toEqual(['exchange', 'exchange']);
+  });
   test('requires two advancing samples, updates the cached client and state, then stops polling', async () => {
     respond(exchange());
     const final = exchange();
