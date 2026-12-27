@@ -4,6 +4,8 @@ const SubgraphState = require('../utils/state/subgraph');
 const BottleneckLimiters = require('../utils/load/bottleneck-limiters');
 const DiscordUtil = require('../utils/discord');
 
+const STATUS_TIMEOUT_MS = 10000;
+
 class SubgraphStatusService {
   // If there is any fatal error with this deployment, return the reason message.
   // Underlying implementation is different depending on the subgraph provider.
@@ -50,7 +52,7 @@ class SubgraphStatusService {
     const status = await BottleneckLimiters.schedule(
       endpointIndex,
       subgraphName,
-      async () => await axios.post(statusUrl)
+      async () => await axios.post(statusUrl, undefined, { signal: AbortSignal.timeout(STATUS_TIMEOUT_MS) })
     );
     return status;
   }

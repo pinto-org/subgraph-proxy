@@ -17,6 +17,8 @@ const EVM_RPC_URLS = process.env.EVM_RPC_URLS?.split(',');
 
 const ENABLED_CRON_JOBS = process.env.ENABLED_CRON_JOBS?.split(',');
 
+const ENDPOINT_TIMEOUT_MS = Number(process.env.ENDPOINT_TIMEOUT_MS || 25000);
+
 const CACHE_GQL_URL = process.env.CACHE_GQL_URL;
 
 // Validation
@@ -32,6 +34,10 @@ if (ENDPOINTS.length !== ENDPOINT_RATE_LIMITS.length || ENDPOINTS.length !== END
 
 if (ENDPOINT_UTILIZATION_PREFERENCE.some((u) => u < 0 || u > 1)) {
   throw new Error('Invalid environment configured: utilization out of range');
+}
+
+if (!Number.isInteger(ENDPOINT_TIMEOUT_MS) || ENDPOINT_TIMEOUT_MS <= 0) {
+  throw new Error('Invalid environment configured: ENDPOINT_TIMEOUT_MS must be a number of milliseconds');
 }
 
 if (!CACHE_GQL_URL) {
@@ -110,6 +116,11 @@ class EnvUtil {
 
   static getEndpointUtilizationPreference() {
     return ENDPOINT_UTILIZATION_PREFERENCE;
+  }
+
+  // Longest time in ms to wait for one response from an endpoint
+  static getEndpointTimeout() {
+    return ENDPOINT_TIMEOUT_MS;
   }
 
   static getEnabledSubgraphs() {

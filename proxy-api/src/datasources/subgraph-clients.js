@@ -1,6 +1,7 @@
 const { GraphQLClient } = require('graphql-request');
 const EnvUtil = require('../utils/env');
 const BottleneckLimiters = require('../utils/load/bottleneck-limiters');
+const EndpointTimeoutError = require('../error/endpoint-timeout-error');
 
 class SubgraphClients {
   // Stores the clients, key format endpointIndex-subgraphName (based on the ordering in .env)
@@ -17,8 +18,14 @@ class SubgraphClients {
   static async makeCallableClient(endpointIndex, subgraphName) {
     const callableClient = async (query, variables) => {
       const client = this.getClient(endpointIndex, subgraphName);
-      const response = await client.request(query, variables);
-      return response;
+      // Covers the entire response. The time spent waiting for the limiter is not included.
+      const signal = AbortSignal.timeout(EnvUtil.getEndpointTimeout());
+      try {
+        // The client does not accept an empty string here
+        return await client.request({ document: query || ' ', variables, signal });
+      } catch (e) {
+        throw signal.aborted ? new EndpointTimeoutError() : e;
+      }
     };
     const limiterWrapped = await BottleneckLimiters.wrap(endpointIndex, subgraphName, callableClient);
     return limiterWrapped;

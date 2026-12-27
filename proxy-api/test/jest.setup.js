@@ -6,6 +6,7 @@ jest.mock('../src/utils/env', () => {
     endpointsForSubgraph: jest.fn(),
     getEndpoints: jest.fn(),
     getEndpointRateLimits: jest.fn(),
+    getEndpointTimeout: jest.fn(),
     getEndpointUtilizationPreference: jest.fn(),
     getEnabledSubgraphs: jest.fn(),
     getEndpointSgIds: jest.fn(),
