@@ -1,8 +1,13 @@
 const http = require('http');
+const zlib = require('zlib');
 const SubgraphClients = require('../src/datasources/subgraph-clients');
 const BottleneckLimiters = require('../src/utils/load/bottleneck-limiters');
 const EnvUtil = require('../src/utils/env');
 const EndpointTimeoutError = require('../src/error/endpoint-timeout-error');
+const EndpointConnectionError = require('../src/error/endpoint-connection-error');
+const RequestError = require('../src/error/request-error');
+const SubgraphProxyService = require('../src/services/subgraph-proxy-service');
+const SubgraphState = require('../src/utils/state/subgraph');
 
 describe('Endpoint timeout', () => {
   let server;
@@ -61,6 +66,59 @@ describe('Endpoint timeout', () => {
     expect(error.message).not.toContain('subgraph-path');
     // The connection does not remain open
     await closed;
+  });
+
+  test('Accepts a compressed response of unknown length', async () => {
+    const beans = Array.from({ length: 20000 }, (_, i) => ({ id: `${i}` }));
+    respond = (_, res) => {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+      const gzip = zlib.createGzip();
+      gzip.pipe(res);
+      gzip.end(JSON.stringify({ data: { beans } }));
+    };
+    await expect(request()).resolves.toEqual({ beans });
+  });
+
+  test.each([
+    ['closes the connection', (req) => req.socket.destroy()],
+    [
+      'closes the connection during the response',
+      (req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': 1000 });
+        res.write('{"data":', () => req.socket.destroy());
+      }
+    ]
+  ])('Reports an endpoint which %s', async (_, handler) => {
+    jest.spyOn(console, 'log').mockImplementationOnce(() => {});
+    respond = handler;
+    const error = await request().catch((e) => e);
+    expect(error).toBeInstanceOf(EndpointConnectionError);
+    expect(error).toMatchObject({
+      statusCode: 502,
+      showMessage: true,
+      message: 'The subgraph could not be reached. Please try again later.'
+    });
+  });
+
+  test('Prefers the reason from an endpoint which did respond', async () => {
+    jest.spyOn(EnvUtil, 'endpointsForSubgraph').mockReturnValue([0, 1]);
+    jest.spyOn(SubgraphState, 'getLatestSubgraphErrorCheck').mockReturnValue(new Date());
+    jest.spyOn(SubgraphState, 'allHaveErrors').mockReturnValue(false);
+    const fail = (...errors) =>
+      SubgraphProxyService._throwFailureReason('bean', errors, {
+        getFailedEndpoints: () => [0, 1],
+        getUnsyncdEndpoints: () => [],
+        getStaleEndpoints: () => []
+      });
+    await expect(fail(new EndpointConnectionError(), new Error('bad query'))).rejects.toEqual(
+      new RequestError('bad query')
+    );
+    await expect(fail(new EndpointTimeoutError(), new EndpointConnectionError())).rejects.toBeInstanceOf(
+      EndpointConnectionError
+    );
+    await expect(fail(new EndpointTimeoutError(), new EndpointTimeoutError())).rejects.toBeInstanceOf(
+      EndpointTimeoutError
+    );
   });
 
   describe('Configuration', () => {
