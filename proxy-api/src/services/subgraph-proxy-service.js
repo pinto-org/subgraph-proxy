@@ -16,6 +16,8 @@ const FatalEndpointError = require('../error/fatal-endpoint-error');
 
 // No further retry of the same endpoint starts later than this after the request came in
 const RETRY_LIMIT_MS = 35000;
+// Our chain head can be slightly older than the one of the user
+const FUTURE_BLOCK_TOLERANCE_MS = 10000;
 
 class SubgraphProxyService {
   // Proxies a subgraph request, accounting for version numbers and indexed blocks
@@ -111,7 +113,10 @@ class SubgraphProxyService {
           // Identify whether the exception was related to the block number requested
           const failedBlock = await this._failedBlockException(e, endpointIndex, subgraphName);
           if (failedBlock) {
-            if (failedBlock > SubgraphState.getEndpointBlock(endpointIndex, subgraphName) + 50) {
+            const chain = SubgraphState.getEndpointChain(endpointIndex, subgraphName);
+            const latestAcceptable =
+              SubgraphState.getEndpointBlock(endpointIndex, subgraphName) + SubgraphState.syncToleranceBlocks(chain);
+            if (failedBlock > latestAcceptable) {
               // User requested block that has not been indexed yet
               stepRecorder.unsyncd(endpointIndex);
             } else {
@@ -194,7 +199,8 @@ class SubgraphProxyService {
 
       SubgraphState.setEndpointBlock(endpointIndex, subgraphName, indexedBlock);
       const chain = SubgraphState.getEndpointChain(endpointIndex, subgraphName);
-      if (requestedBlock > (await ChainState.getChainHead(chain)) + 5) {
+      const tolerance = ChainState.blocksPerInterval(chain, FUTURE_BLOCK_TOLERANCE_MS);
+      if (requestedBlock > (await ChainState.getChainHead(chain)) + tolerance) {
         // User requested a future block. This is never allowed
         throw new RequestError(
           `The requested block ${requestedBlock} is invalid for chain ${chain} (chain head is ${await ChainState.getChainHead(chain)}).`

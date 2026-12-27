@@ -2,6 +2,9 @@ const EnvUtil = require('../env');
 const SemVerUtil = require('../semver');
 const ChainState = require('./chain');
 
+// An endpoint which is further behind the chain head than this is out of sync
+const SYNC_TOLERANCE_MS = 100000;
+
 class SubgraphState {
   /// Key is subgraphName
   // Latest timestamp of when an error check was performed for subgraphName
@@ -172,10 +175,18 @@ class SubgraphState {
     return blocks[blocks.length - 1];
   }
 
-  // Not a perfect assumption - the endpoint is considered in sync if it is within 50 blocks of the chain head.
+  static syncToleranceBlocks(chain) {
+    return ChainState.blocksPerInterval(chain, SYNC_TOLERANCE_MS);
+  }
+
+  // Not a perfect assumption - the endpoint is considered in sync if it is within 100 seconds of the chain head.
   static async isInSync(endpointIndex, subgraphName) {
     const chain = this.getEndpointChain(endpointIndex, subgraphName);
-    return chain && this.getEndpointBlock(endpointIndex, subgraphName) + 50 > (await ChainState.getChainHead(chain));
+    return (
+      chain &&
+      this.getEndpointBlock(endpointIndex, subgraphName) + this.syncToleranceBlocks(chain) >
+        (await ChainState.getChainHead(chain))
+    );
   }
 
   static async isStaleVersion(endpointIndex, subgraphName) {

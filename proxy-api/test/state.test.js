@@ -42,6 +42,21 @@ describe('State: Derived functions', () => {
     expect(await SubgraphState.isInSync(0, 'bean')).toBeTruthy();
     expect(await SubgraphState.isInSync(1, 'bean')).toBeFalsy();
   });
+  test.each([
+    ['base', 499, 500],
+    ['arbitrum', 399, 400],
+    ['ethereum', 7, 8]
+  ])('Accepts an endpoint on %s which is less than 100 seconds behind', async (chain, inSync, outOfSync) => {
+    const head = 75790120;
+    jest.spyOn(ChainState, 'getChainHead').mockResolvedValueOnce(head).mockResolvedValueOnce(head);
+    jest.spyOn(SubgraphState, 'getEndpointChain').mockReturnValueOnce(chain).mockReturnValueOnce(chain);
+    jest
+      .spyOn(SubgraphState, 'getEndpointBlock')
+      .mockReturnValueOnce(head - inSync)
+      .mockReturnValueOnce(head - outOfSync);
+    expect(await SubgraphState.isInSync(0, 'bean')).toBe(true);
+    expect(await SubgraphState.isInSync(0, 'bean')).toBe(false);
+  });
   test('Checks whether all endpoints have errors', () => {
     SubgraphState.setEndpointHasErrors(0, 'beanstalk', true);
     SubgraphState.setEndpointHasErrors(1, 'beanstalk', true);
