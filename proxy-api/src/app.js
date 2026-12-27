@@ -31,7 +31,9 @@ async function appStartup() {
       if (!(err instanceof Error)) {
         err = new Error(err);
       }
-      ctx.status = err.statusCode || err.status || 500;
+      // Axios errors carry the upstream status, which is 200 when only reading the response body failed.
+      const status = err.statusCode || err.status;
+      ctx.status = status >= 400 ? status : 500;
       ctx.body = {
         message: err.showMessage ? err.message : 'Internal Server Error.'
       };

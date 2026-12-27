@@ -22,12 +22,12 @@
   "license": "ISC",
   "dependencies": {
     "@koa/cors": "^5.0.0",
-    "axios": "^1.7.4",
+    "axios": "^1.22.0",
     "bottleneck": "^2.19.5",
     "dotenv": "^16.4.5",
     "ethers": "^6.13.2",
     "graphql-request": "^6.1.0",
-    "koa": "^2.15.3",
+    "koa": "^2.16.4",
     "koa-bodyparser": "^4.4.1",
     "koa-router": "^12.0.1",
     "node-cron": "^3.0.3"
@@ -35,5 +35,13 @@
   "devDependencies": {
     "jest": "^29.7.0",
     "prettier": "^3.3.3"
+  },
+  "overrides": {
+    "ethers": {
+      "ws": "^8.23.0"
+    },
+    "node-cron": {
+      "uuid": "^11.1.1"
+    }
   }
 }
