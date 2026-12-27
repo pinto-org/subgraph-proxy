@@ -1,5 +1,5 @@
 const { parse } = require('graphql');
-const { verify, endpoints } = require('../scripts/check-pintostalk');
+const { verify, endpoints, checkOpeningCaps } = require('../scripts/check-pintostalk');
 const { rewardFixture } = require('./fixtures/pintostalk-rewards');
 const { metadata } = require('../src/services/pinto-readiness');
 const cid = 'QmSsyYxM9nJi5wsQM21Ej6AWGpb4oLY1dhxNgF5GSrLnwC';
@@ -61,7 +61,13 @@ function fixture() {
       ...meta(1),
       seasons: [
         { season: 18396, sunriseBlock: '75750228', beans: '10734900565229' },
-        { ...latest, beans: '10734901809945', price: '0.054324', marketCap: '583162.80592345218' }
+        {
+          ...latest,
+          incentiveBeans: '1244716',
+          beans: '10734901809945',
+          price: '0.054324',
+          marketCap: '583162.80592345218'
+        }
       ],
       fields: [
         { season: 18396, temperature: '5213', unharvestablePods: '46629995413273' },
@@ -371,4 +377,102 @@ test('reject unrelated targets and old grafts', () => {
   ]) {
     expect(() => endpoints('direct', { ...env, PINTO_REPLAY_URL: url })).toThrow();
   }
+});
+
+function historyFixture() {
+  const { anchor, token } = fixture();
+  const rows = Array.from({ length: 252 }, (_, i) => ({
+    season: 13974 + i,
+    beans: '10642681298306',
+    incentiveBeans: '7316018',
+    sunriseBlock: String(47808826 + 1800 * i),
+    price: '0.029047',
+    marketCap: '309138.176180269228'
+  }));
+  const snapshots = rows.map(({ season, sunriseBlock, price }) => ({
+    seasonNumber: season,
+    supply: '10642688614324',
+    instPrice: price,
+    lastUpdateBlockNumber: sunriseBlock
+  }));
+  const graph = jest.fn(async (name, fields) => {
+    const ast = parse('{' + fields + '}').definitions[0].selectionSet.selections;
+    if (name === 'pintostalk') {
+      const [, lo, hi] = fields.match(/season_gte:(\d+),season_lte:(\d+)/);
+      return { ...anchor, seasons: rows.filter((r) => r.season >= Number(lo) && r.season <= Number(hi)) };
+    }
+    expect(name).toBe('pinto');
+    expect(ast.length).toBeLessThanOrEqual(25);
+    const result = { ...token[47808826] };
+    for (const entry of ast) {
+      const n = Number(entry.alias.value.slice(1));
+      expect(entry.name.value).toBe('beanHourlySnapshot');
+      expect(fields).toContain(
+        'id:"0xb170000aeefa790fa61d6e837d1035906839a3c8-' + n + '",block:{number:' + rows[n - 13974].sunriseBlock + '}'
+      );
+      result['s' + n] = snapshots[n - 13974];
+    }
+    return result;
+  });
+  return { graph, rows, snapshots, latest: { ...rows.at(-1) }, token: token[47808826] };
+}
+test('independently compares each historic opening cap, including the last partial page', async () => {
+  const { graph, latest } = historyFixture();
+  expect(await checkOpeningCaps(graph, latest)).toBe(252);
+  expect(graph).toHaveBeenCalledTimes(13);
+});
+test.each([
+  [
+    'mid-page price',
+    (f) => {
+      f.rows[32].price = '0.029048';
+    },
+    /Price mismatch at Season 14006/
+  ],
+  [
+    'wrong cap by one unit',
+    (f) => {
+      f.rows[250].marketCap = '309138.176180269229';
+    },
+    /market cap at Season 14224/
+  ],
+  [
+    'skipped Season',
+    (f) => {
+      f.rows.splice(45, 1);
+    },
+    /Incomplete Season/
+  ],
+  [
+    'incorrect block',
+    (f) => {
+      f.snapshots[2].lastUpdateBlockNumber = '47808826';
+    },
+    /Wrong PINTO snapshot/
+  ],
+  [
+    'missing supply',
+    (f) => {
+      f.snapshots[0].supply = '0';
+    },
+    /Wrong PINTO snapshot/
+  ],
+  [
+    'different index',
+    (f) => {
+      f.token._meta.deployment = cid;
+    },
+    /Unexpected token index/
+  ],
+  [
+    'changed final block',
+    (f) => {
+      f.latest.sunriseBlock = String(Number(f.latest.sunriseBlock) + 1);
+    },
+    /Final Sunrise changed/
+  ]
+])('rejects a historical %s', async (_, change, error) => {
+  const f = historyFixture();
+  change(f);
+  await expect(checkOpeningCaps(f.graph, f.latest)).rejects.toThrow(error);
 });

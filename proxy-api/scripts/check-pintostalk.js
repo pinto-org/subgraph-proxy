@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { setTimeout: delay } = require('node:timers/promises');
 const { parseUnits, id } = require('ethers');
+const { checkCap } = require('./pintostalk-cap');
 const { current, ready, metadata, releases } = require('../src/services/pinto-readiness');
 
 const diamond = '0xd1a0d188e861ed9d15773a2f3574a2e94134ba8f';
@@ -14,8 +15,6 @@ const temperature = '0x7907091f';
 
 function checkOpening(previous, priorField, row, field) {
   assert.ok(/^[1-9]\d*$/.test(row.beans) && /^[1-9]\d*$/.test(previous.beans), 'Missing PINTO supply');
-  const price = parseUnits(row.price, 6);
-  assert.ok(price > 0n && price * BigInt(row.beans) === parseUnits(row.marketCap, 12), 'Wrong opening market cap');
   assert.ok(
     /^\d+$/.test(priorField.unharvestablePods) && /^\d+(\.\d+)?$/.test(field.podRate),
     'Missing Pod Rate inputs'
@@ -29,20 +28,7 @@ function checkOpening(previous, priorField, row, field) {
   );
 }
 
-// Like the full release check in subgraphs#49, compare opening balances at
-// Sunrise and use the prior close for Pod Rate. Later transfers change supply.
-async function checkCheckpoint({ graph, rpc }, season, block) {
-  const selection = `first:2,block:{number:${block}},orderBy:season,orderDirection:asc`;
-  const where = `season_in:[${season - 1},${season}]`;
-  const rows = `seasons(${selection},where:{${where}})`;
-  const [a, b] = await Promise.all([
-    graph(
-      'pintostalk',
-      `${rows}{season beans sunriseBlock incentiveBeans price marketCap}
-     fields:fieldHourlySnapshots(${selection},where:{field:"${diamond}",${where}}){season temperature deltaTemperature podRate unharvestablePods}`
-    ),
-    graph('pinto', `${rows}{season beanHourlySnapshot{supply}}`)
-  ]);
+function checkIndexes(a, b, block) {
   for (const data of [a, b]) {
     assert.ok(
       !data.errors &&
@@ -63,6 +49,79 @@ async function checkCheckpoint({ graph, rpc }, season, block) {
     b._meta.deployment === tokenCid && b.version.versionNumber === '1.4.1' && b.version.subgraphName === 'pinto',
     'Unexpected token index'
   );
+}
+
+// Market cap uses the opening supply. A Season's closing supply can differ,
+// and the token snapshot's stored marketCap is rounded before the incentive.
+// Read each supply and price at the exact Sunrise, with bounded serial requests.
+async function checkOpeningCaps(graph, latest, rpc) {
+  const height = Number(latest.sunriseBlock);
+  assert.ok(Number.isSafeInteger(height) && height >= 47808826, 'Invalid final block');
+  assert.ok(Number.isSafeInteger(latest.season) && latest.season >= 13974 && latest.season < 100000, 'Invalid range');
+  let previous = 0;
+  // Base totalSupply one block before the restored Sunrise, checked by the preflight.
+  let priorSupply = '10642681298306';
+  for (let first = 13974; first <= latest.season; first += 250) {
+    const last = Math.min(first + 249, latest.season);
+    const a = await graph(
+      'pintostalk',
+      `seasons(first:250,block:{number:${height}},orderBy:season,orderDirection:asc,
+        where:{season_gte:${first},season_lte:${last}}){season sunriseBlock beans incentiveBeans price marketCap}`
+    );
+    assert.equal(a.seasons.length, last - first + 1, 'Incomplete Season page starting at ' + first);
+    for (let offset = 0; offset < a.seasons.length; offset += 25) {
+      const batch = a.seasons.slice(offset, offset + 25);
+      const lookups = batch.map(({ season, sunriseBlock }, i) => {
+        assert.equal(season, first + offset + i, 'Expected Season ' + (first + offset + i));
+        const n = Number(sunriseBlock);
+        assert.ok(
+          Number.isSafeInteger(n) && String(n) === sunriseBlock && n > previous && n <= height,
+          'Unordered Sunrise for Season ' + season
+        );
+        if (season === 13974) assert.equal(n, 47808826, 'Incorrect first Sunrise');
+        previous = n;
+        return `s${season}:beanHourlySnapshot(id:"${token}-${season}",block:{number:${n}}){
+          seasonNumber supply instPrice lastUpdateBlockNumber
+        }`;
+      });
+      const b = await graph('pinto', lookups.join(' '));
+      checkIndexes(a, b, height);
+      for (const row of batch) {
+        const { season, sunriseBlock, price } = row;
+        const snap = b['s' + season];
+        assert.ok(
+          snap?.seasonNumber === season &&
+            snap.lastUpdateBlockNumber === sunriseBlock &&
+            typeof snap.supply === 'string' &&
+            /^[1-9]\d*$/.test(snap.supply),
+          'Wrong PINTO snapshot at Season ' + season
+        );
+        const unit = parseUnits(snap.instPrice, 6);
+        assert.ok(unit > 0n && unit === parseUnits(price, 6), 'Price mismatch at Season ' + season);
+        await checkCap(rpc, row, priorSupply, snap.supply);
+        priorSupply = row.beans;
+      }
+    }
+  }
+  assert.equal(previous, height, 'Final Sunrise changed');
+  return latest.season - 13974 + 1;
+}
+
+// Like the full release check in subgraphs#49, compare opening balances at
+// Sunrise and use the prior close for Pod Rate. Later transfers change supply.
+async function checkCheckpoint({ graph, rpc }, season, block) {
+  const selection = `first:2,block:{number:${block}},orderBy:season,orderDirection:asc`;
+  const where = `season_in:[${season - 1},${season}]`;
+  const rows = `seasons(${selection},where:{${where}})`;
+  const [a, b] = await Promise.all([
+    graph(
+      'pintostalk',
+      `${rows}{season beans sunriseBlock incentiveBeans price marketCap}
+     fields:fieldHourlySnapshots(${selection},where:{field:"${diamond}",${where}}){season temperature deltaTemperature podRate unharvestablePods}`
+    ),
+    graph('pinto', `${rows}{season beanHourlySnapshot{supply}}`)
+  ]);
+  checkIndexes(a, b, block);
   for (const list of [a.seasons, a.fields, b.seasons]) {
     assert.deepEqual(
       list.map((x) => x.season),
@@ -106,10 +165,11 @@ async function checkCheckpoint({ graph, rpc }, season, block) {
       'Base Temperature mismatch'
     );
   }
+  await checkCap(rpc, row, previous.beans, row.beans);
   return row;
 }
 
-async function verify({ graph, rpc, cache, wait = delay }) {
+async function verify({ graph, rpc, cache, wait = delay, allCaps = false }) {
   assert.equal(await rpc('eth_chainId', []), '0x2105', 'Expected Base');
   const sample = async (fields) => {
     const [data, height] = await Promise.all([graph('pintostalk', fields), rpc('eth_blockNumber', [])]);
@@ -156,6 +216,7 @@ async function verify({ graph, rpc, cache, wait = delay }) {
       'Cached latest Season differs'
     );
   }
+  const marketCaps = allCaps ? await checkOpeningCaps(graph, latest, rpc) : undefined;
   // A long archive call may cross another Sunrise or change the backend.
   const { data: end, head: endHead } = await sample(
     'seasons(first:1,orderBy:season,orderDirection:desc){season sunriseBlock}'
@@ -173,6 +234,7 @@ async function verify({ graph, rpc, cache, wait = delay }) {
     heads: [firstHead, secondHead],
     blocks: [first._meta.block.number, second._meta.block.number],
     season: latest.season,
+    marketCaps,
     cache: !!cache
   };
 }
@@ -221,9 +283,16 @@ function endpoints(mode, env) {
 }
 
 if (require.main === module) {
-  (async () => console.log(await verify(endpoints(process.argv[2], process.env))))().catch((e) => {
+  (async () => {
+    const [mode, ...flags] = process.argv.slice(2);
+    assert.ok(
+      flags.length === 0 || (flags.length === 1 && flags[0] === '--all-caps'),
+      'Use direct or public with optional --all-caps'
+    );
+    console.log(await verify({ ...endpoints(mode, process.env), allCaps: flags.length === 1 }));
+  })().catch((e) => {
     console.error(e.code === 'ERR_ASSERTION' ? e.message : 'Verification failed. Check the URLs and archive data.');
     process.exitCode = 1;
   });
 }
-module.exports = { verify, endpoints };
+module.exports = { verify, endpoints, checkOpeningCaps };
