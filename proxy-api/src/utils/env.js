@@ -65,6 +65,20 @@ class EnvUtil {
       const { candidateUrl } = require('../services/pinto-readiness');
       return candidateUrl(subgraphName, ENDPOINT_TYPES[endpointIndex], url) ?? url;
     }
+    // Pin the verified replay before caching the client. A later candidate
+    // must not change this route until it receives a separate release review.
+    if (
+      subgraphName === 'pintostalk' &&
+      ENDPOINT_TYPES[endpointIndex] === 'ormi' &&
+      url.startsWith('https://api.subgraph.ormilabs.com/')
+    ) {
+      const path = new URL(url).pathname;
+      const pinned = path.replace(
+        /\/subgraphs\/pintostalk\/1\.12\.3\/gn(\/?)$/,
+        '/subgraphs/pintostalk-release/1.13.4/gn$1'
+      );
+      return url.replace(path, pinned);
+    }
     // Retire the legacy Ormi price route. Explicit future releases and other providers take precedence.
     if (
       subgraphName === 'pinto' &&

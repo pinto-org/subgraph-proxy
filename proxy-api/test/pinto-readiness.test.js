@@ -1,5 +1,6 @@
 const { ready, releases, candidateUrl } = require('../src/services/pinto-readiness');
 
+const { rewardFixture } = require('./fixtures/pintostalk-rewards');
 const block = 75631000;
 function result(name) {
   return {
@@ -17,7 +18,7 @@ const prefix = 'https://api.subgraph.ormilabs.com/api/public/project/subgraphs/'
 test('only upgrades the two legacy production paths on Ormi', () => {
   expect(candidateUrl('exchange', 'ormi', prefix + 'exchange2/1.3.0/gn')).toBe(prefix + 'exchange2-release/1.3.1/gn');
   expect(candidateUrl('pintostalk', 'ormi', prefix + 'pintostalk/1.12.3/gn?x=1')).toBe(
-    prefix + 'pintostalk-release/1.13.3/gn?x=1'
+    prefix + 'pintostalk-release/1.13.4/gn?x=1'
   );
   for (const path of [
     'exchange2/1.3.10/gn',
@@ -66,40 +67,9 @@ function exchange() {
 }
 
 function stalk() {
-  const rows = Array.from({ length: 64 }, (_, i) => {
-    const id = '0x' + i.toString(16).padStart(40, '0');
-    return {
-      id: id + '-0-0xb170000aeefa790fa61d6e837d1035906839a3c8',
-      farmer: { id, creationBlock: i < 15 ? '74696501' : '50000000' },
-      publisherExecutions: i ? 0 : 2460,
-      operatorExecutions: i ? 0 : 2468,
-      publisherPosAmount: i ? '0' : '1321321128',
-      publisherNegAmount: '0',
-      operatorPosAmount: i ? '0' : '1335251128',
-      operatorNegAmount: '0'
-    };
-  });
-  const before = rows.map((r) => ({ ...r }));
-  before[0].operatorExecutions--;
-  before.push({ ...before[1], id: before[0].id.replace('-0-', '-<\u0014-'), operatorExecutions: 1 });
-  const later = rows.map((r) => ({ ...r }));
-  const extra = '0x39f02ca7bec0660a095dd153b6d4d191d5090536';
-  later.push({
-    ...rows[1],
-    id: extra + '-0-0xb170000aeefa790fa61d6e837d1035906839a3c8',
-    farmer: { id: extra },
-    operatorExecutions: 4,
-    operatorPosAmount: '24000000'
-  });
-  later[0].publisherExecutions += 8;
-  later[0].publisherPosAmount = '1369321128';
-  later[1].operatorExecutions += 4;
-  later[1].operatorPosAmount = '24000000';
   return {
     ...result('pintostalk'),
-    later,
-    rows,
-    before,
+    ...rewardFixture(),
     seasons: [{ season: 18343, timestamp: '1798149648', sunriseBlock: '74796359' }],
     policies: [usd, eth, btc, usd, btc].map((well, i) => ({ well, configVersion: i ? '3' : '2' })),
     silo: { stalk: '411707229116370366962213' }
@@ -147,7 +117,7 @@ test('Pintostalk rejects a missing farmer, malformed key, shifted balance, missi
     (d) => d.rows.splice(0, 11),
     (d) => d.later.pop(),
     (d) => (d.later[1].id = d.later[1].id.replace('-0-', '-<\u0014-')),
-    (d) => (d.later[1].operatorPosAmount = '12000000'),
+    (d) => (d.later[1].operatorPosAmount = '999999999'),
     (d) => (d.later[0].publisherExecutions -= 1),
     (d) => (d.rows[0].farmer = null),
     (d) => (d.rows[0].id = 'broken'),
@@ -210,6 +180,13 @@ describe('staged deployment', () => {
     expect(global.fetch.mock.calls.map(([url]) => url)).toEqual(Array(4).fill(endpoint));
     expect(setEndpoint.mock.calls).toEqual([[endpoint], [endpoint]]);
     expect(state.updateStatesWithResult.mock.calls.map((args) => args[1])).toEqual(['exchange', 'exchange']);
+  });
+  test('the read-only candidate cannot be promoted by directly calling the watcher', async () => {
+    await watch(0, 'pintostalk', prefix + 'pintostalk-release/1.13.4/gn');
+    await jest.advanceTimersByTimeAsync(310000);
+    expect(global.fetch).not.toHaveBeenCalled();
+    expect(setEndpoint).not.toHaveBeenCalled();
+    expect(state.updateStatesWithResult).not.toHaveBeenCalled();
   });
   test('requires two advancing samples, updates the cached client and state, then stops polling', async () => {
     respond(exchange());
