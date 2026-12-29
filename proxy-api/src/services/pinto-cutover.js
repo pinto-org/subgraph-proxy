@@ -23,6 +23,8 @@ async function probe(index, name, url, checks) {
 }
 
 function watch(index, name, url) {
+  // Direct callers must observe the same hold as startup.
+  if (!Object.hasOwn(releases, name) || releases[name].autoActivate !== true) return;
   let sample;
   let lastStage;
   function pending(stage) {

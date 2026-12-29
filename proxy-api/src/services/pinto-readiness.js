@@ -1,5 +1,6 @@
 // Release checks for the Base upgrades at blocks 69,998,926 and 74,696,501.
 // Never substitute a different provider, deployment tag or future explicit version.
+const { verifyRewardRows } = require('./pintostalk-rewards');
 const eth = '0x3e111115a82df6190e36adf0d552880663a4dbf1';
 const btc = '0x3e11226fe3d85142b734abce6e58918d5828d1b4';
 const usd = '0x3e1133ac082716ddc3114bbefeed8b1731ea9cb1';
@@ -13,6 +14,7 @@ const fields = [
   'operatorPosAmount',
   'operatorNegAmount'
 ];
+const rewardFields = `id rewardType rewardToken farmer{id creationBlock} ${fields.join(' ')}`;
 const releases = {
   exchange: {
     autoActivate: true,
@@ -31,18 +33,17 @@ const releases = {
     valid: verifyExchange
   },
   pintostalk: {
-    // The graft parent is missing Season 13974. Reward checks alone cannot
-    // authorize a switch. Keep this off until a clean index is reconciled.
+    // Env pins the verified replay at startup. Keep in-memory promotion off.
     autoActivate: false,
     from: 'pintostalk/1.12.3',
     to: 'pintostalk-release',
-    version: '1.13.3',
-    cid: 'QmSxHEe9rbJ3iXJrXwFvm23ZFj1TxQXaSaV3cXdwHTQANA',
+    version: '1.13.4',
+    cid: 'QmSsyYxM9nJi5wsQM21Ej6AWGpb4oLY1dhxNgF5GSrLnwC',
     query: `seasons(first:1,orderBy:season,orderDirection:desc){season sunriseBlock timestamp:createdAt}
       silo(id:"0xd1a0d188e861ed9d15773a2f3574a2e94134ba8f",block:{number:72220000}){stalk}
-      before:tractorRewards(first:100,block:{number:74696500}){id ${fields.join(' ')}}
-      rows:tractorRewards(first:100,block:{number:74696501}){id farmer{id creationBlock} ${fields.join(' ')}}
-      later:tractorRewards(first:100,block:{number:75630781}){id farmer{id} ${fields.join(' ')}}
+      before:tractorRewards(first:100,block:{number:74696500}){${rewardFields}}
+      rows:tractorRewards(first:100,block:{number:74696501}){${rewardFields}}
+      later:tractorRewards(first:100,block:{number:75630781}){${rewardFields}}
       policies:autoConvertWellPolicyRecords(where:{transactionHash:"0xdf9864c812293a967230d3d028852c90c27790adea49e802008f3c9ee5338a79"},orderBy:logIndex){well configVersion}`,
     valid: verifyRewards
   }
@@ -102,7 +103,9 @@ function verifyExchange({ prior, cut, fees, trades }) {
 function verifyRewards({ before, rows, later, policies, seasons, silo, _meta }) {
   const season = seasons[0];
   if (
-    !(Number(season.sunriseBlock) >= 74796359 && Number(season.sunriseBlock) <= _meta.block.number) ||
+    !Number.isSafeInteger(Number(season.sunriseBlock)) ||
+    Number(season.sunriseBlock) < 74796359 ||
+    Number(season.sunriseBlock) > _meta.block.number ||
     silo.stalk !== '411707229116370366962213'
   )
     return false;
@@ -113,49 +116,7 @@ function verifyRewards({ before, rows, later, policies, seasons, silo, _meta }) 
     )
   )
     return false;
-  if (
-    before.length !== 65 ||
-    rows.length !== 64 ||
-    rows.filter((r) => r.farmer.creationBlock === '74696501').length !== 15
-  )
-    return false;
-  const balances = new Map();
-  const sums = fields.map(() => 0n);
-  for (const r of before) {
-    const id = r.id.replace('-<\u0014-', '-0-');
-    const prev = balances.get(id);
-    balances.set(
-      id,
-      fields.map((k, i) => {
-        sums[i] += BigInt(r[k]);
-        return (prev?.[i] ?? 0n) + BigInt(r[k]);
-      })
-    );
-  }
-  if (sums.join() !== '2460,2468,1321321128,0,1335251128,0') return false;
-  for (const r of rows) {
-    if (r.id !== r.farmer.id + '-0-0xb170000aeefa790fa61d6e837d1035906839a3c8') return false;
-    if (!fields.every((k, i) => balances.get(r.id)?.[i] === BigInt(r[k]))) return false;
-    balances.delete(r.id);
-  }
-  if (balances.size || later.length >= 100 || _meta.block.number < 75630781) return false;
-
-  // Check the eight subsequent tips at a fixed height. In 1.13.2 these
-  // events recreated malformed keys even after the one-time repair.
-  const byId = new Map(rows.map((r) => [r.id, r]));
-  const totals = fields.map(() => 0n);
-  const seen = new Set();
-  for (const r of later) {
-    if (seen.has(r.id) || r.id !== r.farmer.id + '-0-0xb170000aeefa790fa61d6e837d1035906839a3c8') return false;
-    seen.add(r.id);
-    const prior = byId.get(r.id);
-    for (const [i, k] of fields.entries()) {
-      if (BigInt(r[k]) < BigInt(prior?.[k] ?? 0)) return false;
-      totals[i] += BigInt(r[k]);
-    }
-    byId.delete(r.id);
-  }
-  return byId.size === 0 && totals.join() === '2468,2476,1369321128,0,1383251128,0';
+  return _meta.block.number >= 75630781 && verifyRewardRows({ before, rows, later });
 }
 
 function current(name, data, head) {
